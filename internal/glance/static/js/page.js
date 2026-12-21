@@ -947,6 +947,29 @@ function restoreGroupTabStates(element, groupTabStates) {
     }
 }
 
+// The server HTML of a form field has no idea what the user typed. Morphing
+// it would reset the field to the server value (usually empty) while the user
+// is typing, or between typing and submitting. Keep such fields untouched.
+function isUserEditedField(node) {
+    if (!(node instanceof HTMLElement) || !node.matches("input, textarea, select")) {
+        return false;
+    }
+
+    if (node === document.activeElement) {
+        return true;
+    }
+
+    if (node instanceof HTMLSelectElement) {
+        return [...node.options].some((option) => option.selected !== option.defaultSelected);
+    }
+
+    if (node.type === "checkbox" || node.type === "radio") {
+        return node.checked !== node.defaultChecked;
+    }
+
+    return node.value !== node.defaultValue;
+}
+
 // Applies a single widget's freshly rendered HTML to the live DOM using
 // Idiomorph so unrelated nodes (scroll position, open popovers, focus) are
 // left untouched instead of doing a crude innerHTML replacement.
@@ -967,7 +990,14 @@ function _applyWidgetUpdate(widgetId, html) {
     htmlElem.style.overflowAnchor = "none";
 
     try {
-        Idiomorph.morph(target, html, { morphStyle: "outerHTML" });
+        Idiomorph.morph(target, html, {
+            morphStyle: "outerHTML",
+            ignoreActiveValue: true,
+            callbacks: {
+                // Returning false keeps the old node as it is.
+                beforeNodeMorphed: (oldNode) => !isUserEditedField(oldNode),
+            },
+        });
     } finally {
         htmlElem.style.overflowAnchor = prevAnchor;
     }
