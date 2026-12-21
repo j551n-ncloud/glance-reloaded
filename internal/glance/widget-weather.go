@@ -18,15 +18,22 @@ import (
 var weatherWidgetTemplate = mustParseTemplate("weather.html", "widget-base.html")
 
 type weatherWidget struct {
-	widgetBase   `yaml:",inline"`
-	Location     string                      `yaml:"location"`
-	ShowAreaName bool                        `yaml:"show-area-name"`
-	HideLocation bool                        `yaml:"hide-location"`
-	HourFormat   string                      `yaml:"hour-format"`
-	Units        string                      `yaml:"units"`
-	Place        *openMeteoPlaceResponseJson `yaml:"-"`
-	Weather      *weather                    `yaml:"-"`
-	TimeLabels   [12]string                  `yaml:"-"`
+	widgetBase          `yaml:",inline"`
+	Location            string                      `yaml:"location"`
+	ShowAreaName        bool                        `yaml:"show-area-name"`
+	HideLocation        bool                        `yaml:"hide-location"`
+	AllowLocationChange bool                        `yaml:"allow-location-change"`
+	HourFormat          string                      `yaml:"hour-format"`
+	Units               string                      `yaml:"units"`
+	Place               *openMeteoPlaceResponseJson `yaml:"-"`
+	Weather             *weather                    `yaml:"-"`
+	TimeLabels          [12]string                  `yaml:"-"`
+
+	// IsLocationOverridden is true while a location picked in the browser
+	// replaces the configured one.
+	IsLocationOverridden bool                  `yaml:"-"`
+	locations            *weatherLocationStore `yaml:"-"`
+	seenLocationVersion  uint64                `yaml:"-"`
 }
 
 var timeLabels12h = [12]string{"2am", "4am", "6am", "8am", "10am", "12pm", "2pm", "4pm", "6pm", "8pm", "10pm", "12am"}
@@ -56,7 +63,61 @@ func (widget *weatherWidget) initialize() error {
 	return nil
 }
 
+func (widget *weatherWidget) setProviders(providers *widgetProviders) {
+	widget.widgetBase.setProviders(providers)
+
+	if widget.AllowLocationChange && providers.weatherLocations != nil {
+		widget.locations = providers.weatherLocations
+		widget.locations.allow(widget.Location)
+	}
+}
+
+// requiresUpdate also reports true when the location was changed in the
+// browser, so the change shows without waiting for the next hourly update.
+func (widget *weatherWidget) requiresUpdate(now *time.Time) bool {
+	if widget.locations != nil && widget.locations.version(widget.Location) != widget.seenLocationVersion {
+		return true
+	}
+
+	return widget.widgetBase.requiresUpdate(now)
+}
+
+func (widget *weatherWidget) applyLocationOverride() error {
+	if widget.locations == nil {
+		return nil
+	}
+
+	override, version := widget.locations.get(widget.Location)
+	if version == widget.seenLocationVersion {
+		return nil
+	}
+
+	if override == nil {
+		// Reset: geocode the configured location again.
+		widget.Place = nil
+		widget.IsLocationOverridden = false
+		widget.seenLocationVersion = version
+		return nil
+	}
+
+	loc, err := time.LoadLocation(override.Timezone)
+	if err != nil {
+		return fmt.Errorf("loading timezone of saved location: %v", err)
+	}
+
+	override.location = loc
+	widget.Place = override
+	widget.IsLocationOverridden = true
+	widget.seenLocationVersion = version
+	return nil
+}
+
 func (widget *weatherWidget) update(ctx context.Context) {
+	if err := widget.applyLocationOverride(); err != nil {
+		widget.withError(err).scheduleEarlyUpdate()
+		return
+	}
+
 	if widget.Place == nil {
 		place, err := fetchOpenMeteoPlaceFromName(widget.Location)
 		if err != nil {

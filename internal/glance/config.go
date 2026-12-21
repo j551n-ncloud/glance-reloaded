@@ -67,6 +67,10 @@ type config struct {
 	} `yaml:"branding"`
 
 	Pages []page `yaml:"pages"`
+
+	// configPath is the main config file. It is set after parsing and used
+	// to place state files, such as saved weather locations, next to it.
+	configPath string `yaml:"-"`
 }
 
 type user struct {

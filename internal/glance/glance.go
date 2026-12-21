@@ -34,13 +34,18 @@ type application struct {
 
 	parsedManifest []byte
 
-	slugToPage   map[string]*page
-	widgetByID   map[uint64]widget
-	widgetToPage map[uint64]*page
+	slugToPage map[string]*page
+	widgetByID map[uint64]widget
 
 	sseMu                sync.RWMutex
 	sseClients           map[*sseClient]struct{}
+	sseInFlightMu        sync.Mutex
+	sseInFlight          map[*page]bool
+	sseLastHTMLMu        sync.Mutex
+	sseLastHTML          map[uint64]string
 	DynamicUpdateEnabled bool
+
+	weatherLocations *weatherLocationStore
 
 	RequiresAuth           bool
 	authSecretKey          []byte
@@ -56,8 +61,9 @@ func newApplication(c *config) (*application, error) {
 		Config:               *c,
 		slugToPage:           make(map[string]*page),
 		widgetByID:           make(map[uint64]widget),
-		widgetToPage:         make(map[uint64]*page),
 		sseClients:           make(map[*sseClient]struct{}),
+		sseInFlight:          make(map[*page]bool),
+		sseLastHTML:          make(map[uint64]string),
 		DynamicUpdateEnabled: !c.Server.DisableDynamicUpdates,
 	}
 	config := &app.Config
@@ -154,8 +160,10 @@ func newApplication(c *config) (*application, error) {
 
 	app.slugToPage[""] = &config.Pages[0]
 
+	app.weatherLocations = newWeatherLocationStore(weatherLocationsPathFromConfigPath(c.configPath))
 	providers := &widgetProviders{
-		assetResolver: app.StaticAssetPath,
+		assetResolver:    app.StaticAssetPath,
+		weatherLocations: app.weatherLocations,
 	}
 
 	for p := range config.Pages {
@@ -183,7 +191,6 @@ func newApplication(c *config) (*application, error) {
 		for i := range page.HeadWidgets {
 			widget := page.HeadWidgets[i]
 			app.widgetByID[widget.GetID()] = widget
-			app.widgetToPage[widget.GetID()] = page
 			widget.setProviders(providers)
 		}
 
@@ -197,7 +204,6 @@ func newApplication(c *config) (*application, error) {
 			for w := range column.Widgets {
 				widget := column.Widgets[w]
 				app.widgetByID[widget.GetID()] = widget
-				app.widgetToPage[widget.GetID()] = page
 				widget.setProviders(providers)
 			}
 		}
@@ -364,6 +370,7 @@ func (a *application) handlePageContentRequest(w http.ResponseWriter, r *http.Re
 		defer page.mu.Unlock()
 
 		page.updateOutdatedWidgets()
+		a.sseForgetPage(page)
 		err = pageContentTemplate.Execute(&responseBytes, pageData)
 	}()
 
@@ -466,6 +473,7 @@ func (a *application) server() (func() error, func() error) {
 
 	mux.HandleFunc("/api/widgets/{widget}/{path...}", a.handleWidgetRequest)
 	mux.HandleFunc("GET /api/sse/updates", a.handleSSEUpdates)
+	mux.HandleFunc("POST /api/weather/location", a.handleWeatherLocationRequest)
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})

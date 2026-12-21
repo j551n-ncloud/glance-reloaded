@@ -22,10 +22,30 @@
     </div>
 
     {{ if not .HideLocation }}
+    {{ if .AllowLocationChange }}
+    <div class="weather-location-picker margin-top-15" data-weather-location-key="{{ .Location }}">
+        <button type="button" class="weather-location-toggle flex items-center justify-center gap-7 size-h5" title="Change location" aria-expanded="false">
+            <div class="location-icon"></div>
+            <div class="text-truncate">{{ .Place.Name }}{{ if and .ShowAreaName .Place.Area }}, {{ .Place.Area }}{{ end }}{{ if .Place.Country }}, {{ .Place.Country }}{{ end }}</div>
+        </button>
+        <form class="weather-location-form" hidden>
+            <input class="weather-location-input" type="text" name="name" maxlength="200" placeholder="City, Country" autocomplete="off" aria-label="Location name">
+            <div class="weather-location-actions flex gap-10 justify-center flex-wrap">
+                <button type="submit" class="weather-location-action">Set</button>
+                <button type="button" class="weather-location-action" data-weather-action="gps">Use my location</button>
+                {{ if .IsLocationOverridden }}
+                <button type="button" class="weather-location-action" data-weather-action="reset" title="Back to {{ .Location }}">Reset</button>
+                {{ end }}
+            </div>
+            <div class="weather-location-status size-h6 color-subdue text-center" aria-live="polite"></div>
+        </form>
+    </div>
+    {{ else }}
     <div class="flex items-center justify-center margin-top-15 gap-7 size-h5">
         <div class="location-icon"></div>
         <div class="text-truncate">{{ .Place.Name }},{{ if .ShowAreaName }} {{ .Place.Area }},{{ end }} {{ .Place.Country }}</div>
     </div>
+    {{ end }}
     {{ end }}
 </div>
 {{ end }}
