@@ -67,6 +67,10 @@ type config struct {
 	} `yaml:"branding"`
 
 	Pages []page `yaml:"pages"`
+
+	// configPath is the main config file. It is set after parsing and used
+	// to place state files, such as saved weather locations, next to it.
+	configPath string `yaml:"-"`
 }
 
 type user struct {
@@ -138,7 +142,7 @@ func newConfigFromYAML(contents []byte) (*config, error) {
 }
 
 var envVariableNamePattern = regexp.MustCompile(`^[A-Z0-9_]+$`)
-var configVariablePattern = regexp.MustCompile(`(^|.)\$\{(?:([a-zA-Z]+):)?([a-zA-Z0-9_-]+)\}`)
+var configVariablePattern = regexp.MustCompile(`(\\?)\$\{(?:([a-zA-Z]+):)?([a-zA-Z0-9_-]+)\}`)
 
 // Parses variables defined in the config such as:
 // ${API_KEY} 				            - gets replaced with the value of the API_KEY environment variable

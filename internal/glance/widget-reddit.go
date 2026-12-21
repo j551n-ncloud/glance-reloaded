@@ -1,29 +1,41 @@
 package glance
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"html"
 	"html/template"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/andybalholm/cascadia"
 	utls "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
+	"golang.org/x/net/html"
 )
 
 var (
 	redditWidgetHorizontalCardsTemplate = mustParseTemplate("reddit-horizontal-cards.html", "widget-base.html")
 	redditWidgetVerticalCardsTemplate   = mustParseTemplate("reddit-vertical-cards.html", "widget-base.html")
 )
+
+var (
+	redditChallengePattern = regexp.MustCompile(`await\(async \w+\s*=>\s*\w+\s*\+\s*\w+\)\("([^"]+)"\)`)
+	redditTokenPattern     = regexp.MustCompile(`name="jsc_token"\s+value="([^"]+)"`)
+)
+
+var (
+	redditPostsSelector     = cascadia.MustCompile("shreddit-post")
+	redditFlairSelector     = cascadia.MustCompile("shreddit-post-flair")
+	redditThumbnailSelector = cascadia.MustCompile("div[slot='thumbnail'] img")
+)
+
+var redditClients = make(map[string]redditClient)
 
 type redditWidget struct {
 	widgetBase          `yaml:",inline"`
@@ -41,16 +53,12 @@ type redditWidget struct {
 	Limit               int               `yaml:"limit"`
 	CollapseAfter       int               `yaml:"collapse-after"`
 	RequestURLTemplate  string            `yaml:"request-url-template"`
+	client              redditClient      `yaml:"-"`
+}
 
-	AppAuth struct {
-		Name   string `yaml:"name"`
-		ID     string `yaml:"id"`
-		Secret string `yaml:"secret"`
-
-		enabled        bool
-		accessToken    string
-		tokenExpiresAt time.Time
-	} `yaml:"app-auth"`
+type redditClient struct {
+	instance        requestDoer
+	fetchGuestToken func() (string, error)
 }
 
 func (widget *redditWidget) initialize() error {
@@ -76,19 +84,28 @@ func (widget *redditWidget) initialize() error {
 		widget.TopPeriod = "day"
 	}
 
-	if widget.RequestURLTemplate != "" {
-		if !strings.Contains(widget.RequestURLTemplate, "{REQUEST-URL}") {
-			return errors.New("no `{REQUEST-URL}` placeholder specified")
-		}
+	po := &widget.Proxy
+
+	if po.Timeout == 0 {
+		po.Timeout = durationField(5 * time.Second)
 	}
 
-	a := &widget.AppAuth
-	if a.Name != "" || a.ID != "" || a.Secret != "" {
-		if a.Name == "" || a.ID == "" || a.Secret == "" {
-			return errors.New("application name, client ID and client secret are required")
+	clientKey := fmt.Sprintf("%s|%t|%d", po.URL, po.AllowInsecure, po.Timeout)
+	client, ok := redditClients[clientKey]
+	if !ok {
+		c, err := widget.newClient()
+		if err != nil {
+			return err
 		}
-		a.enabled = true
+		client = redditClient{
+			instance:        c,
+			fetchGuestToken: newRedditGuestTokenFetcher(c),
+		}
+
+		redditClients[clientKey] = client
 	}
+
+	widget.client = client
 
 	widget.
 		withTitle("r/" + widget.Subreddit).
@@ -129,33 +146,6 @@ func (widget *redditWidget) Render() template.HTML {
 
 }
 
-type subredditResponseJson struct {
-	Data struct {
-		Children []struct {
-			Data struct {
-				Id            string  `json:"id"`
-				Title         string  `json:"title"`
-				Upvotes       int     `json:"ups"`
-				Url           string  `json:"url"`
-				Time          float64 `json:"created"`
-				CommentsCount int     `json:"num_comments"`
-				Domain        string  `json:"domain"`
-				Permalink     string  `json:"permalink"`
-				Stickied      bool    `json:"stickied"`
-				Pinned        bool    `json:"pinned"`
-				IsSelf        bool    `json:"is_self"`
-				Thumbnail     string  `json:"thumbnail"`
-				Flair         string  `json:"link_flair_text"`
-				ParentList    []struct {
-					Id        string `json:"id"`
-					Subreddit string `json:"subreddit"`
-					Permalink string `json:"permalink"`
-				} `json:"crosspost_parent_list"`
-			} `json:"data"`
-		} `json:"children"`
-	} `json:"data"`
-}
-
 func (widget *redditWidget) parseCustomCommentsURL(subreddit, postId, postPath string) string {
 	template := strings.ReplaceAll(widget.CommentsURLTemplate, "{SUBREDDIT}", subreddit)
 	template = strings.ReplaceAll(template, "{POST-ID}", postId)
@@ -165,228 +155,182 @@ func (widget *redditWidget) parseCustomCommentsURL(subreddit, postId, postPath s
 }
 
 func (widget *redditWidget) fetchSubredditPosts() (forumPostList, error) {
-	var client requestDoer = redditHTTPClient
-	var baseURL string
-	var requestURL string
-	var headers http.Header
-	query := url.Values{}
-	app := &widget.AppAuth
-
-	if !app.enabled {
-		baseURL = "https://www.reddit.com"
-		headers = http.Header{
-			"User-Agent": []string{getBrowserUserAgentHeader()},
-		}
-	} else {
-		baseURL = "https://oauth.reddit.com"
-
-		if app.accessToken == "" || time.Now().Add(time.Minute).After(app.tokenExpiresAt) {
-			if err := widget.fetchNewAppAccessToken(); err != nil {
-				return nil, fmt.Errorf("fetching new app access token: %v", err)
-			}
-		}
-
-		headers = http.Header{
-			"Authorization": []string{"Bearer " + app.accessToken},
-			"User-Agent":    []string{app.Name + "/1.0"},
-		}
-	}
-
-	if widget.Limit > 25 {
-		query.Set("limit", strconv.Itoa(widget.Limit))
-	}
-
-	if widget.Search != "" {
-		query.Set("q", widget.Search+" subreddit:"+widget.Subreddit)
-		query.Set("sort", widget.SortBy)
-		requestURL = fmt.Sprintf("%s/search.json?%s", baseURL, query.Encode())
-	} else {
-		if widget.SortBy == "top" {
-			query.Set("t", widget.TopPeriod)
-		}
-		requestURL = fmt.Sprintf("%s/r/%s/%s.json?%s", baseURL, widget.Subreddit, widget.SortBy, query.Encode())
-	}
-
-	if widget.RequestURLTemplate != "" {
-		requestURL = strings.ReplaceAll(widget.RequestURLTemplate, "{REQUEST-URL}", requestURL)
-	} else if widget.Proxy.client != nil {
-		client = widget.Proxy.client
-	}
-
-	request, err := http.NewRequest("GET", requestURL, nil)
+	body, err := widget.fetchSubredditHTML()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("fetching page HTML: %v", err)
 	}
-	request.Header = headers
 
-	loid, err := getRedditLoidCookie()
+	posts, err := widget.extractPostsFromSubredditHTML(body)
 	if err != nil {
-		fmt.Printf("Error fetching reddit loid cookie: %v\n", err)
-		return nil, errors.New("could not solve reddit challenge")
-	}
-	request.AddCookie(&http.Cookie{Name: "loid", Value: loid})
-
-	responseJson, err := decodeJsonFromRequest[subredditResponseJson](client, request)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(responseJson.Data.Children) == 0 {
-		return nil, fmt.Errorf("no posts found")
-	}
-
-	posts := make(forumPostList, 0, len(responseJson.Data.Children))
-
-	for i := range responseJson.Data.Children {
-		post := &responseJson.Data.Children[i].Data
-
-		if post.Stickied || post.Pinned {
-			continue
-		}
-
-		var commentsUrl string
-
-		if widget.CommentsURLTemplate == "" {
-			commentsUrl = "https://www.reddit.com" + post.Permalink
-		} else {
-			commentsUrl = widget.parseCustomCommentsURL(widget.Subreddit, post.Id, post.Permalink)
-		}
-
-		forumPost := forumPost{
-			Title:           html.UnescapeString(post.Title),
-			DiscussionUrl:   commentsUrl,
-			TargetUrlDomain: post.Domain,
-			CommentCount:    post.CommentsCount,
-			Score:           post.Upvotes,
-			TimePosted:      time.Unix(int64(post.Time), 0),
-		}
-
-		if post.Thumbnail != "" && post.Thumbnail != "self" && post.Thumbnail != "default" && post.Thumbnail != "nsfw" {
-			forumPost.ThumbnailUrl = html.UnescapeString(post.Thumbnail)
-		}
-
-		if !post.IsSelf {
-			forumPost.TargetUrl = post.Url
-		}
-
-		if widget.ShowFlairs && post.Flair != "" {
-			forumPost.Tags = append(forumPost.Tags, post.Flair)
-		}
-
-		if len(post.ParentList) > 0 {
-			forumPost.IsCrosspost = true
-			forumPost.TargetUrlDomain = "r/" + post.ParentList[0].Subreddit
-
-			if widget.CommentsURLTemplate == "" {
-				forumPost.TargetUrl = "https://www.reddit.com" + post.ParentList[0].Permalink
-			} else {
-				forumPost.TargetUrl = widget.parseCustomCommentsURL(
-					post.ParentList[0].Subreddit,
-					post.ParentList[0].Id,
-					post.ParentList[0].Permalink,
-				)
-			}
-		}
-
-		posts = append(posts, forumPost)
+		return nil, fmt.Errorf("extracting posts from HTML: %v", err)
 	}
 
 	return posts, nil
 }
 
-func (widget *redditWidget) fetchNewAppAccessToken() error {
-	body := strings.NewReader("grant_type=client_credentials")
-	req, err := http.NewRequest("POST", "https://www.reddit.com/api/v1/access_token", body)
+func (widget *redditWidget) fetchSubredditHTML() ([]byte, error) {
+	token, err := widget.client.fetchGuestToken()
 	if err != nil {
-		return fmt.Errorf("creating request for app access token: %v", err)
+		return nil, fmt.Errorf("getting guest token: %v", err)
 	}
 
-	app := &widget.AppAuth
-	req.SetBasicAuth(app.ID, app.Secret)
-	req.Header.Add("User-Agent", app.Name+"/1.0")
-	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
-
-	type tokenResponse struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
+	params := url.Values{}
+	params.Set("name", widget.Subreddit)
+	params.Set("feedViewType", "compactView")
+	if widget.SortBy == "top" {
+		params.Set("t", widget.TopPeriod)
 	}
 
-	client := ternary(widget.Proxy.client != nil, widget.Proxy.client, defaultHTTPClient)
-	response, err := decodeJsonFromRequest[tokenResponse](client, req)
+	postsURL := fmt.Sprintf("https://www.reddit.com/svc/shreddit/community-more-posts/%s/?%s", widget.SortBy, params.Encode())
+
+	request, err := http.NewRequest("GET", postsURL, nil)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("error creating request: %v", err)
 	}
 
-	app.accessToken = response.AccessToken
-	app.tokenExpiresAt = time.Now().Add(time.Duration(response.ExpiresIn) * time.Second)
+	request.Header.Set("User-Agent", getBrowserUserAgentHeader())
+	request.Header.Set("Authorization", "Bearer "+token)
 
-	return nil
+	response, err := widget.client.instance.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("error making request: %v", err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected response status: %v", response.Status)
+	}
+
+	postsBody, err := readAllLimited(response.Body, defaultMaxResponseBodyLength)
+	if err != nil {
+		return nil, fmt.Errorf("error reading response: %v", err)
+	}
+
+	return postsBody, nil
 }
 
-// On Windows the default HTTP client works fine, but on Linux it seems to
-// get detected and blocked by reddit (or cloudflare) presumably because of TLS fingerprinting,
-// so we use uTLS to mimic a real browser's TLS fingerprint, which seems to work around the issue
-var redditHTTPClient = &http.Client{Transport: &http2.Transport{
-	DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
+func (widget *redditWidget) extractPostsFromSubredditHTML(content []byte) (forumPostList, error) {
+	// try to skip everything before the <body> tag since the page has like 300k bytes of embedded CSS
+	bodyIndex := bytes.Index(content, []byte("<body>"))
+	if bodyIndex != -1 {
+		content = content[bodyIndex:]
+	}
+
+	doc, err := html.Parse(bytes.NewReader(content))
+	if err != nil {
+		return nil, err
+	}
+
+	nodes := cascadia.QueryAll(doc, redditPostsSelector)
+	posts := make(forumPostList, 0, len(nodes))
+
+	for _, node := range nodes {
+		if nodeAttributePresent(node, "stickied") {
+			continue
 		}
 
-		tcpConn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-		if err != nil {
-			return nil, err
+		title := nodeAttribute(node, "post-title")
+		comments := tryParseInt(nodeAttribute(node, "comment-count"))
+		score := tryParseInt(nodeAttribute(node, "score"))
+		timePosted, _ := time.Parse("2006-01-02T15:04:05.000000-0700", nodeAttribute(node, "created-timestamp"))
+		permalink := nodeAttribute(node, "permalink")
+		postType := nodeAttribute(node, "post-type")
+
+		var discussionURL string
+		var targetURL string
+		var targetURLDomain string
+		var crosspost bool
+		var thumbnailURL string
+
+		if widget.CommentsURLTemplate == "" {
+			discussionURL = fmt.Sprintf("https://www.reddit.com%s", permalink)
+		} else {
+			subreddit, id := parseRedditPermalink(permalink)
+			discussionURL = widget.parseCustomCommentsURL(subreddit, id, permalink)
 		}
 
-		uconn := utls.UClient(tcpConn, &utls.Config{
-			ServerName: host,
-		}, utls.HelloFirefox_Auto)
+		if nodeAttributePresent(node, "is-crosspost") {
+			crosspost = true
+			contentHref := nodeAttribute(node, "content-href")
+			subreddit, id := parseRedditPermalink(contentHref)
+			if widget.CommentsURLTemplate == "" {
+				targetURL = fmt.Sprintf("https://www.reddit.com%s", contentHref)
+			} else {
+				targetURL = widget.parseCustomCommentsURL(subreddit, id, contentHref)
+			}
 
-		if err := uconn.HandshakeContext(ctx); err != nil {
-			tcpConn.Close()
-			return nil, err
+			targetURLDomain = "r/" + subreddit
+		} else {
+			if postType != "text" { // this may need further refinement for other post types
+				targetURL = nodeAttribute(node, "content-href")
+				targetURLDomain = extractDomainFromUrl(targetURL)
+			}
+
+			thumbnailNode := cascadia.Query(node, redditThumbnailSelector)
+			if thumbnailNode != nil {
+				thumbnailURL = html.UnescapeString(nodeAttribute(thumbnailNode, "src"))
+			}
 		}
 
-		return uconn, nil
-	},
-}}
+		tags := make([]string, 0)
 
-var (
-	redditChallengePattern = regexp.MustCompile(`await\(async \w+\s*=>\s*\w+\s*\+\s*\w+\)\("([^"]+)"\)`)
-	redditTokenPattern     = regexp.MustCompile(`name="token"\s+value="([^"]+)"`)
-)
+		if widget.ShowFlairs {
+			flairNode := cascadia.Query(node, redditFlairSelector)
+			if flairNode != nil {
+				var text strings.Builder
+				nodeCollectText(flairNode, &text)
+				trimmed := strings.TrimSpace(text.String())
+				if trimmed != "" {
+					tags = append(tags, trimmed)
+				}
+			}
+		}
 
-// Allows all widget instances to share a single loid cookie, since we don't want to draw
-// too much attention by making a lot of requests to the flow that allows us to obtain
-// the cookie required to access the .json endpoints
-var getRedditLoidCookie = func() func() (string, error) {
+		posts = append(posts, forumPost{
+			Title:           title,
+			DiscussionUrl:   discussionURL,
+			ThumbnailUrl:    thumbnailURL,
+			TargetUrl:       targetURL,
+			TargetUrlDomain: targetURLDomain,
+			CommentCount:    comments,
+			Score:           score,
+			TimePosted:      timePosted,
+			Tags:            tags,
+			IsCrosspost:     crosspost,
+		})
+	}
+
+	return posts, nil
+}
+
+var newRedditGuestTokenFetcher = func(client requestDoer) func() (string, error) {
 	var lastUpdate time.Time
-	var cachedLoid string
+	var cachedToken string
 
 	return NewSingleflight(func() (string, error) {
-		// Caching for 6 hours is a bit arbitrary, presumably the cookie is valid for 24 hours,
-		// but we want to keep the cache time short in the event that a cookie becomes invalid
+		// Caching for 6 hours is a bit arbitrary, the token is valid for 24 hours,
+		// but we want to keep the cache time short in the event that a token becomes invalid
 		// for whatever reason, since we don't have a way to force refresh it
-		if time.Since(lastUpdate) < 6*time.Hour && cachedLoid != "" {
-			return cachedLoid, nil
+		if time.Since(lastUpdate) < 6*time.Hour && cachedToken != "" {
+			return cachedToken, nil
 		}
 
-		loid, err := fetchRedditLoidCookie()
+		token, err := fetchRedditGuestToken(client)
 		if err != nil {
-			if cachedLoid != "" {
-				fmt.Printf("Error fetching new reddit loid cookie, using cached value: %v\n", err)
-				return cachedLoid, nil
+			if cachedToken != "" {
+				fmt.Printf("Error fetching new reddit guest token, using cached value: %v\n", err)
+				return cachedToken, nil
 			}
 			return "", err
 		}
 
 		lastUpdate = time.Now()
-		cachedLoid = loid
-		return loid, nil
+		cachedToken = token
+		return token, nil
 	})
-}()
+}
 
-func fetchRedditLoidCookie() (string, error) {
+func fetchRedditGuestToken(client requestDoer) (string, error) {
 	request, err := http.NewRequest("GET", "https://www.reddit.com/", nil)
 	if err != nil {
 		return "", err
@@ -394,7 +338,7 @@ func fetchRedditLoidCookie() (string, error) {
 
 	setBrowserUserAgentHeader(request)
 
-	response, err := redditHTTPClient.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return "", err
 	}
@@ -404,7 +348,7 @@ func fetchRedditLoidCookie() (string, error) {
 		return "", fmt.Errorf("unexpected status code %d when requesting challenge page", response.StatusCode)
 	}
 
-	challengeBody, err := io.ReadAll(response.Body)
+	challengeBody, err := readAllLimited(response.Body, defaultMaxResponseBodyLength)
 	if err != nil {
 		return "", err
 	}
@@ -427,7 +371,7 @@ func fetchRedditLoidCookie() (string, error) {
 	params := url.Values{
 		"solution":     {solution},
 		"js_challenge": {"1"},
-		"token":        {token},
+		"jsc_token":    {token},
 	}
 	request, err = http.NewRequest("GET", "https://www.reddit.com/?"+params.Encode(), nil)
 	if err != nil {
@@ -436,7 +380,7 @@ func fetchRedditLoidCookie() (string, error) {
 
 	setBrowserUserAgentHeader(request)
 
-	response, err = redditHTTPClient.Do(request)
+	response, err = client.Do(request)
 	if err != nil {
 		return "", err
 	}
@@ -447,10 +391,79 @@ func fetchRedditLoidCookie() (string, error) {
 	}
 
 	for _, cookie := range response.Cookies() {
-		if cookie.Name == "loid" {
+		if cookie.Name == "token_v2" {
 			return cookie.Value, nil
 		}
 	}
 
-	return "", fmt.Errorf("no loid cookie found")
+	return "", fmt.Errorf("no token_v2 cookie found")
+}
+
+func (widget *redditWidget) newClient() (*http.Client, error) {
+	var proxy func(*http.Request) (*url.URL, error)
+
+	if widget.Proxy.URL != "" {
+		parsedProxyURL, err := url.Parse(widget.Proxy.URL)
+		if err != nil {
+			return nil, fmt.Errorf("parsing proxy URL: %w", err)
+		}
+		proxy = http.ProxyURL(parsedProxyURL)
+	}
+
+	client := &http.Client{
+		Timeout: time.Duration(widget.Proxy.Timeout),
+		Transport: &http.Transport{
+			Proxy:           proxy,
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: widget.Proxy.AllowInsecure},
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+
+				tcpConn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+
+				spec, err := utls.UTLSIdToSpec(utls.HelloFirefox_Auto)
+				if err != nil {
+					tcpConn.Close()
+					return nil, err
+				}
+				for _, ext := range spec.Extensions {
+					// net/http can't speak HTTP/2 over a uTLS conn, so offer only http/1.1.
+					if alpn, ok := ext.(*utls.ALPNExtension); ok {
+						alpn.AlpnProtocols = []string{"http/1.1"}
+					}
+				}
+
+				uconn := utls.UClient(tcpConn, &utls.Config{
+					ServerName: host,
+				}, utls.HelloCustom)
+				if err := uconn.ApplyPreset(&spec); err != nil {
+					tcpConn.Close()
+					return nil, err
+				}
+
+				if err := uconn.HandshakeContext(ctx); err != nil {
+					tcpConn.Close()
+					return nil, err
+				}
+
+				return uconn, nil
+			},
+		}}
+
+	return client, nil
+}
+
+func parseRedditPermalink(permalink string) (string, string) {
+	parts := strings.Split(strings.Trim(permalink, "/"), "/")
+	if len(parts) < 5 {
+		return "", ""
+	}
+	subreddit := parts[1]
+	postID := parts[3]
+	return subreddit, postID
 }

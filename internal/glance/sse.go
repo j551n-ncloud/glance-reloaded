@@ -10,9 +10,11 @@ import (
 )
 
 // sseClient represents a single browser tab connected to the live update stream.
+// Each tab subscribes to the page it shows, so it only receives updates for
+// that page's widgets.
 type sseClient struct {
 	ch   chan string
-	done <-chan struct{}
+	page *page
 }
 
 func (a *application) sseRegisterClient(c *sseClient) {
@@ -39,6 +41,17 @@ func (a *application) handleSSEUpdates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	pg, exists := a.slugToPage[r.URL.Query().Get("page")]
+	if !exists {
+		http.Error(w, "unknown page", http.StatusNotFound)
+		return
+	}
+
+	if !pg.DynamicUpdatesEnabled() {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "SSE not supported", http.StatusInternalServerError)
@@ -55,7 +68,7 @@ func (a *application) handleSSEUpdates(w http.ResponseWriter, r *http.Request) {
 
 	client := &sseClient{
 		ch:   make(chan string, 16),
-		done: r.Context().Done(),
+		page: pg,
 	}
 	a.sseRegisterClient(client)
 	defer a.sseUnregisterClient(client)
@@ -81,8 +94,9 @@ func (a *application) handleSSEUpdates(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// sseUpdateLoop periodically checks widgets for outdated content and pushes
-// any changes to connected clients. It's a no-op when nobody is connected.
+// sseUpdateLoop periodically checks the pages that connected tabs are viewing
+// for outdated widgets and pushes any changes to those tabs. Pages that nobody
+// has open are not updated, so their widgets make no upstream requests.
 func (a *application) sseUpdateLoop(ctx context.Context) {
 	if !a.DynamicUpdateEnabled {
 		return
@@ -101,65 +115,147 @@ func (a *application) sseUpdateLoop(ctx context.Context) {
 	}
 }
 
-func (a *application) sseBroadcastWidgetUpdate(msg string) {
+func (a *application) sseBroadcastWidgetUpdate(pg *page, msg string) {
 	a.sseMu.RLock()
 	defer a.sseMu.RUnlock()
 
 	for c := range a.sseClients {
+		if c.page != pg {
+			continue
+		}
+
 		select {
 		case c.ch <- msg:
 		default:
+			// The tab is not reading fast enough. It catches up with the
+			// next change of this widget or on its next page load.
 		}
 	}
 }
 
-func (a *application) sseCheckAndPushUpdates(ctx context.Context) {
+func (a *application) sseViewedPages() []*page {
 	a.sseMu.RLock()
-	clientCount := len(a.sseClients)
-	a.sseMu.RUnlock()
-	if clientCount == 0 {
+	defer a.sseMu.RUnlock()
+
+	seen := make(map[*page]struct{})
+	pages := make([]*page, 0, 2)
+
+	for c := range a.sseClients {
+		if _, ok := seen[c.page]; ok {
+			continue
+		}
+
+		seen[c.page] = struct{}{}
+		pages = append(pages, c.page)
+	}
+
+	return pages
+}
+
+// sseCheckAndPushUpdates starts one update run per viewed page. A page that is
+// still busy (for example a widget waiting on a slow upstream) is skipped
+// instead of waited on, so it never delays updates for other pages.
+func (a *application) sseCheckAndPushUpdates(ctx context.Context) {
+	for _, pg := range a.sseViewedPages() {
+		a.sseInFlightMu.Lock()
+		if a.sseInFlight[pg] {
+			a.sseInFlightMu.Unlock()
+			continue
+		}
+		a.sseInFlight[pg] = true
+		a.sseInFlightMu.Unlock()
+
+		go func(pg *page) {
+			defer func() {
+				a.sseInFlightMu.Lock()
+				delete(a.sseInFlight, pg)
+				a.sseInFlightMu.Unlock()
+			}()
+
+			a.sseUpdatePage(ctx, pg)
+		}(pg)
+	}
+}
+
+func pageTopLevelWidgets(pg *page) []widget {
+	all := make([]widget, 0, len(pg.HeadWidgets))
+	all = append(all, pg.HeadWidgets...)
+
+	for c := range pg.Columns {
+		all = append(all, pg.Columns[c].Widgets...)
+	}
+
+	return all
+}
+
+// sseForgetPage drops the remembered HTML of a page's widgets. Call it when
+// the widgets were updated outside the SSE loop (a normal page load), because
+// tabs that were already open did not receive that content. The next SSE run
+// then pushes the current HTML even if it equals what was pushed before.
+func (a *application) sseForgetPage(pg *page) {
+	a.sseLastHTMLMu.Lock()
+	defer a.sseLastHTMLMu.Unlock()
+
+	for _, w := range pageTopLevelWidgets(pg) {
+		delete(a.sseLastHTML, w.GetID())
+	}
+}
+
+func (a *application) sseUpdatePage(ctx context.Context, pg *page) {
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+
+	now := time.Now()
+	outdated := make([]widget, 0)
+
+	for _, w := range pageTopLevelWidgets(pg) {
+		if w.requiresUpdate(&now) {
+			outdated = append(outdated, w)
+		}
+	}
+
+	if len(outdated) == 0 {
 		return
 	}
 
-	now := time.Now()
-
 	var wg sync.WaitGroup
-	for widgetID, w := range a.widgetByID {
-		if !w.requiresUpdate(&now) {
-			continue
-		}
-
-		pg, exists := a.widgetToPage[widgetID]
-		if !exists || !pg.DynamicUpdatesEnabled() {
-			continue
-		}
-
+	for _, w := range outdated {
 		wg.Add(1)
-		go func(w widget, pg *page) {
+		go func(w widget) {
 			defer wg.Done()
-
-			pg.mu.Lock()
-			defer pg.mu.Unlock()
-
-			recheckNow := time.Now()
-			if !w.requiresUpdate(&recheckNow) {
-				return
-			}
-
 			w.update(ctx)
-			html := string(w.Render())
-
-			type payload struct {
-				WidgetID uint64 `json:"widgetId"`
-				HTML     string `json:"html"`
-			}
-			msg, err := json.Marshal(payload{WidgetID: w.GetID(), HTML: html})
-			if err != nil {
-				return
-			}
-
-			a.sseBroadcastWidgetUpdate(string(msg))
-		}(w, pg)
+		}(w)
 	}
 	wg.Wait()
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	type payload struct {
+		WidgetID uint64 `json:"widgetId"`
+		HTML     string `json:"html"`
+	}
+
+	for _, w := range outdated {
+		html := string(w.Render())
+
+		// Many widgets refresh on a timer but return the same content.
+		// Skipping unchanged HTML saves bandwidth and a needless DOM morph.
+		a.sseLastHTMLMu.Lock()
+		unchanged := a.sseLastHTML[w.GetID()] == html
+		a.sseLastHTML[w.GetID()] = html
+		a.sseLastHTMLMu.Unlock()
+
+		if unchanged {
+			continue
+		}
+
+		msg, err := json.Marshal(payload{WidgetID: w.GetID(), HTML: html})
+		if err != nil {
+			continue
+		}
+
+		a.sseBroadcastWidgetUpdate(pg, string(msg))
+	}
 }

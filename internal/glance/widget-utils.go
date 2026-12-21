@@ -11,9 +11,12 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/html"
 )
 
 var (
@@ -59,6 +62,19 @@ func setBrowserUserAgentHeader(request *http.Request) {
 	request.Header.Set("User-Agent", getBrowserUserAgentHeader())
 }
 
+const defaultMaxResponseBodyLength = 1024 * 1024 * 10 // 10 MB
+
+func readAllLimited(r io.Reader, max int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, errors.New("response body exceeds size limit")
+	}
+	return b, nil
+}
+
 func decodeJsonFromRequest[T any](client requestDoer, request *http.Request) (T, error) {
 	var result T
 
@@ -68,7 +84,7 @@ func decodeJsonFromRequest[T any](client requestDoer, request *http.Request) (T,
 	}
 	defer response.Body.Close()
 
-	body, err := io.ReadAll(response.Body)
+	body, err := readAllLimited(response.Body, defaultMaxResponseBodyLength)
 	if err != nil {
 		return result, err
 	}
@@ -108,7 +124,7 @@ func decodeXmlFromRequest[T any](client requestDoer, request *http.Request) (T, 
 	}
 	defer response.Body.Close()
 
-	body, err := io.ReadAll(response.Body)
+	body, err := readAllLimited(response.Body, defaultMaxResponseBodyLength)
 	if err != nil {
 		return result, err
 	}
@@ -132,10 +148,9 @@ func decodeXmlFromRequest[T any](client requestDoer, request *http.Request) (T, 
 	return result, nil
 }
 
-func decodeXmlFromRequestTask[T any](client requestDoer) func(*http.Request) (T, error) {
-	return func(request *http.Request) (T, error) {
-		return decodeXmlFromRequest[T](client, request)
-	}
+type cachedEntry[T any] struct {
+	value     T
+	timestamp time.Time
 }
 
 type workerPoolTask[I any, O any] struct {
@@ -239,4 +254,38 @@ func workerPoolDo[I any, O any](job *workerPoolJob[I, O]) ([]O, []error, error) 
 	}
 
 	return results, errs, err
+}
+
+func nodeAttribute(node *html.Node, attrName string) string {
+	for _, attr := range node.Attr {
+		if attr.Key == attrName {
+			return attr.Val
+		}
+	}
+	return ""
+}
+
+func nodeAttributePresent(node *html.Node, attrName string) bool {
+	for _, attr := range node.Attr {
+		if attr.Key == attrName {
+			return true
+		}
+	}
+	return false
+}
+
+func tryParseInt(value string) int {
+	i, _ := strconv.Atoi(value)
+	return i
+}
+
+func nodeCollectText(node *html.Node, text *strings.Builder) {
+	if node.Type == html.TextNode {
+		text.WriteString(node.Data)
+		return
+	}
+
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		nodeCollectText(child, text)
+	}
 }

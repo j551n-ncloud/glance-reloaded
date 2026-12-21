@@ -114,6 +114,7 @@ func serveApp(configPath string) error {
 			return
 		}
 
+		config.configPath = configPath
 		app, err := newApplication(config)
 		if err != nil {
 			log.Printf("Failed to create application: %v", err)
@@ -165,6 +166,7 @@ func serveApp(configPath string) error {
 			return fmt.Errorf("validating config file: %w", err)
 		}
 
+		config.configPath = configPath
 		app, err := newApplication(config)
 		if err != nil {
 			return fmt.Errorf("creating application: %w", err)

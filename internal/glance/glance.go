@@ -34,13 +34,18 @@ type application struct {
 
 	parsedManifest []byte
 
-	slugToPage   map[string]*page
-	widgetByID   map[uint64]widget
-	widgetToPage map[uint64]*page
+	slugToPage map[string]*page
+	widgetByID map[uint64]widget
 
 	sseMu                sync.RWMutex
 	sseClients           map[*sseClient]struct{}
+	sseInFlightMu        sync.Mutex
+	sseInFlight          map[*page]bool
+	sseLastHTMLMu        sync.Mutex
+	sseLastHTML          map[uint64]string
 	DynamicUpdateEnabled bool
+
+	weatherLocations *weatherLocationStore
 
 	RequiresAuth           bool
 	authSecretKey          []byte
@@ -56,8 +61,9 @@ func newApplication(c *config) (*application, error) {
 		Config:               *c,
 		slugToPage:           make(map[string]*page),
 		widgetByID:           make(map[uint64]widget),
-		widgetToPage:         make(map[uint64]*page),
 		sseClients:           make(map[*sseClient]struct{}),
+		sseInFlight:          make(map[*page]bool),
+		sseLastHTML:          make(map[uint64]string),
 		DynamicUpdateEnabled: !c.Server.DisableDynamicUpdates,
 	}
 	config := &app.Config
@@ -154,8 +160,10 @@ func newApplication(c *config) (*application, error) {
 
 	app.slugToPage[""] = &config.Pages[0]
 
+	app.weatherLocations = newWeatherLocationStore(weatherLocationsPathFromConfigPath(c.configPath))
 	providers := &widgetProviders{
-		assetResolver: app.StaticAssetPath,
+		assetResolver:    app.StaticAssetPath,
+		weatherLocations: app.weatherLocations,
 	}
 
 	for p := range config.Pages {
@@ -183,7 +191,6 @@ func newApplication(c *config) (*application, error) {
 		for i := range page.HeadWidgets {
 			widget := page.HeadWidgets[i]
 			app.widgetByID[widget.GetID()] = widget
-			app.widgetToPage[widget.GetID()] = page
 			widget.setProviders(providers)
 		}
 
@@ -197,7 +204,6 @@ func newApplication(c *config) (*application, error) {
 			for w := range column.Widgets {
 				widget := column.Widgets[w]
 				app.widgetByID[widget.GetID()] = widget
-				app.widgetToPage[widget.GetID()] = page
 				widget.setProviders(providers)
 			}
 		}
@@ -225,6 +231,8 @@ func newApplication(c *config) (*application, error) {
 
 	if config.Branding.AppIconURL == "" {
 		config.Branding.AppIconURL = app.StaticAssetPath("app-icon.png")
+	} else {
+		config.Branding.AppIconURL = app.resolveUserDefinedAssetPath(config.Branding.AppIconURL)
 	}
 
 	if config.Branding.AppBackgroundColor == "" {
@@ -314,13 +322,13 @@ func (a *application) populateTemplateRequestData(data *templateRequestData, r *
 }
 
 func (a *application) handlePageRequest(w http.ResponseWriter, r *http.Request) {
-	page, exists := a.slugToPage[r.PathValue("page")]
-	if !exists {
-		a.handleNotFound(w, r)
+	if a.handleUnauthorizedResponse(w, r, redirectToLogin) {
 		return
 	}
 
-	if a.handleUnauthorizedResponse(w, r, redirectToLogin) {
+	page, exists := a.slugToPage[r.PathValue("page")]
+	if !exists {
+		a.handleNotFound(w, r)
 		return
 	}
 
@@ -342,13 +350,13 @@ func (a *application) handlePageRequest(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *application) handlePageContentRequest(w http.ResponseWriter, r *http.Request) {
-	page, exists := a.slugToPage[r.PathValue("page")]
-	if !exists {
-		a.handleNotFound(w, r)
+	if a.handleUnauthorizedResponse(w, r, showUnauthorizedJSON) {
 		return
 	}
 
-	if a.handleUnauthorizedResponse(w, r, showUnauthorizedJSON) {
+	page, exists := a.slugToPage[r.PathValue("page")]
+	if !exists {
+		a.handleNotFound(w, r)
 		return
 	}
 
@@ -364,6 +372,7 @@ func (a *application) handlePageContentRequest(w http.ResponseWriter, r *http.Re
 		defer page.mu.Unlock()
 
 		page.updateOutdatedWidgets()
+		a.sseForgetPage(page)
 		err = pageContentTemplate.Execute(&responseBytes, pageData)
 	}()
 
@@ -398,11 +407,20 @@ func (a *application) addressOfRequest(r *http.Request) string {
 	}
 
 	ips := strings.Split(forwardedFor, ",")
-	if len(ips) == 0 || ips[0] == "" {
+	if len(ips) == 0 {
 		return remoteAddrWithoutPort()
 	}
 
-	return ips[0]
+	// Use the last (rightmost) IP in X-Forwarded-For, as this is the
+	// one added by the trusted reverse proxy. The leftmost values can
+	// be spoofed by the client and must not be trusted for rate limiting
+	// or other security-sensitive operations.
+	lastIP := strings.TrimSpace(ips[len(ips)-1])
+	if lastIP == "" {
+		return remoteAddrWithoutPort()
+	}
+
+	return lastIP
 }
 
 func (a *application) handleNotFound(w http.ResponseWriter, _ *http.Request) {
@@ -439,7 +457,7 @@ func (a *application) StaticAssetPath(asset string) string {
 }
 
 func (a *application) VersionedAssetPath(asset string) string {
-	return a.Config.Server.BaseURL + asset +
+	return a.Config.Server.BaseURL + "/" + asset +
 		"?v=" + strconv.FormatInt(a.CreatedAt.Unix(), 10)
 }
 
@@ -457,6 +475,7 @@ func (a *application) server() (func() error, func() error) {
 
 	mux.HandleFunc("/api/widgets/{widget}/{path...}", a.handleWidgetRequest)
 	mux.HandleFunc("GET /api/sse/updates", a.handleSSEUpdates)
+	mux.HandleFunc("POST /api/weather/location", a.handleWeatherLocationRequest)
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -500,8 +519,10 @@ func (a *application) server() (func() error, func() error) {
 	}
 
 	server := http.Server{
-		Addr:    fmt.Sprintf("%s:%d", a.Config.Server.Host, a.Config.Server.Port),
-		Handler: mux,
+		Addr:              fmt.Sprintf("%s:%d", a.Config.Server.Host, a.Config.Server.Port),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
 	}
 
 	start := func() error {

@@ -13,7 +13,7 @@
 
 <p align="center">A lightweight, highly customizable dashboard that displays<br> your feeds in a beautiful, streamlined interface</p>
 
-<p align="center"><em>A fork of <a href="https://github.com/glanceapp/glance">glanceapp/glance</a> — all credit for the original project goes to its authors and contributors. This fork adds live, server-pushed widget updates; everything else is unchanged.</em></p>
+<p align="center"><em>A fork of <a href="https://github.com/glanceapp/glance">glanceapp/glance</a> — all credit for the original project goes to its authors and contributors. This fork adds live, server-pushed widget updates and a location picker for the weather widget. Everything else is unchanged.</em></p>
 
 ![](docs/images/readme-main-image.png)
 
@@ -39,6 +39,41 @@ pages:
   - name: Home
     dynamic-updates: false # disables it for just this page
 ```
+
+The server only updates the pages that an open tab shows, and it only sends
+a widget to the tabs that show its page. A widget whose HTML did not change
+is not sent again.
+
+### Weather location picker
+
+The weather widget can let you change its location in the browser. Add
+`allow-location-change: true` to the widget:
+
+```yaml
+- type: weather
+  location: Heidelberg, Germany
+  allow-location-change: true
+```
+
+Click the location below the forecast to open the picker. You have 3 options:
+
+| Option | Result |
+|---|---|
+| Type a place and select **Set** | The widget shows the weather for that place. |
+| Select **Use my location** | The browser sends your position. The widget shows the weather for it. |
+| Select **Reset** | The widget goes back to the location in the config. |
+
+Some notes:
+
+- The picked location applies to all browsers. It also applies to all weather
+  widgets with the same `location` value in the config.
+- Glance saves the picked location in `weather-locations.json`, next to
+  `glance.yml`. The location stays after a restart.
+- **Use my location** needs HTTPS (or `localhost`) and location access in the
+  browser.
+- Glance rounds your position to about 1 km. It sends the rounded position to
+  Open-Meteo for the forecast and timezone, and to OpenStreetMap Nominatim for
+  the place name.
 
 ## Features
 ### Various widgets

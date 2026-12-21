@@ -156,6 +156,7 @@ function setupSearchBoxes() {
 
                 lastQuery = query;
                 inputElement.value = "";
+                changeCurrentBang(null);
 
                 return;
             }
@@ -199,6 +200,7 @@ function setupSearchBoxes() {
         document.addEventListener("keydown", (event) => {
             if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
             if (event.code != "KeyS") return;
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
 
             inputElement.focus();
             event.preventDefault();
@@ -287,8 +289,13 @@ function setupGroups() {
             current = 0;
         }
 
-        const setCurrentTab = (nextCurrent) => {
+        // animate is true only for a user click. A restore after a live
+        // update must not replay the slide-in, and must not touch the
+        // animation of a tab that is already showing.
+        const setCurrentTab = (nextCurrent, animate = false) => {
             group.dataset.currentTab = String(nextCurrent);
+            const wasShowing = tabs[nextCurrent] !== undefined
+                && tabs[nextCurrent].classList.contains("widget-group-content-current");
 
             for (let i = 0; i < titles.length; i++) {
                 titles[i].classList.remove("widget-group-title-current");
@@ -303,10 +310,13 @@ function setupGroups() {
 
             title.classList.add("widget-group-title-current");
             title.setAttribute("aria-selected", "true");
+            if (animate) {
+                tab.style.animation = "";
+            } else if (!wasShowing) {
+                // Set before the class, so the animation never starts.
+                tab.style.animation = "none";
+            }
             tab.classList.add("widget-group-content-current");
-            // Reset in case a prior live update forced this off below —
-            // otherwise a genuine user click would stay silently un-animated.
-            tab.style.animation = "";
             tab.setAttribute("aria-hidden", "false");
         };
 
@@ -347,7 +357,7 @@ function setupGroups() {
 
                     const liveTabs = group.getElementsByClassName("widget-group-contents")[0].children;
                     liveTabs[t].dataset.direction = activeCurrent < t ? "right" : "left";
-                    group._glanceSetCurrentTab(t);
+                    group._glanceSetCurrentTab(t, true);
                 });
             }
         }
@@ -385,6 +395,11 @@ function setupLazyImages() {
             }
         }, 1);
     });
+}
+
+function hasExpandToggleButton(collapsibleContainer) {
+    const next = collapsibleContainer.nextElementSibling;
+    return next !== null && next.classList.contains("expand-toggle-button");
 }
 
 function attachExpandToggleButton(collapsibleContainer) {
@@ -468,6 +483,12 @@ function setupCollapsibleLists() {
             continue;
         }
 
+        // Live updates rerun this setup for the whole page. A list that
+        // already has its button was set up before and must not get another.
+        if (hasExpandToggleButton(list)) {
+            continue;
+        }
+
         attachExpandToggleButton(list);
 
         for (let c = collapseAfter; c < list.children.length; c++) {
@@ -495,6 +516,10 @@ function setupCollapsibleGrids() {
         const collapseAfterRows = parseInt(gridElement.dataset.collapseAfterRows);
 
         if (collapseAfterRows == -1) {
+            continue;
+        }
+
+        if (hasExpandToggleButton(gridElement)) {
             continue;
         }
 
@@ -768,6 +793,15 @@ function initThemePicker() {
     let themePreviewElems = document.getElementsByClassName("current-theme-preview");
     let isLoading = false;
 
+    function syncThemePreset() {
+        presetElems.forEach((e) => {
+            const isActive = e.dataset.key == pageData.theme;
+            e.classList.toggle("current", isActive);
+            e.setAttribute("aria-pressed", isActive ? "true" : "false");
+        });
+    }
+    syncThemePreset();
+
     presetElems.forEach((presetElement) => {
         const themeKey = presetElement.dataset.key;
 
@@ -787,21 +821,20 @@ function initThemePicker() {
             changeTheme(themeKey, function() {
                 isLoading = false;
                 pageData.theme = themeKey;
-                presetElems.forEach((e) => { e.classList.remove("current"); });
+                syncThemePreset();
 
                 Array.from(themePreviewElems).forEach((preview) => {
-                    preview.querySelector(".theme-preset").replaceWith(
-                        presetElement.cloneNode(true)
-                    );
-                })
+                    const button = preview.querySelector(".theme-preset");
+                    const clone = presetElement.cloneNode(true);
 
-                presetElems.forEach((e) => {
-                    if (e.dataset.key != themeKey) return;
-                    e.classList.add("current");
+                    clone.removeAttribute("aria-pressed");
+                    clone.setAttribute("aria-label", "Change theme");
+
+                    button.replaceWith(clone);
                 });
             });
         });
-    })
+    });
 }
 
 async function setupPage() {
@@ -843,6 +876,8 @@ async function setupPage() {
         }, 300);
     }
 
+    setupWeatherLocationPickers();
+    setupLogoutListener();
     _initSSE();
 }
 
@@ -912,6 +947,29 @@ function restoreGroupTabStates(element, groupTabStates) {
     }
 }
 
+// The server HTML of a form field has no idea what the user typed. Morphing
+// it would reset the field to the server value (usually empty) while the user
+// is typing, or between typing and submitting. Keep such fields untouched.
+function isUserEditedField(node) {
+    if (!(node instanceof HTMLElement) || !node.matches("input, textarea, select")) {
+        return false;
+    }
+
+    if (node === document.activeElement) {
+        return true;
+    }
+
+    if (node instanceof HTMLSelectElement) {
+        return [...node.options].some((option) => option.selected !== option.defaultSelected);
+    }
+
+    if (node.type === "checkbox" || node.type === "radio") {
+        return node.checked !== node.defaultChecked;
+    }
+
+    return node.value !== node.defaultValue;
+}
+
 // Applies a single widget's freshly rendered HTML to the live DOM using
 // Idiomorph so unrelated nodes (scroll position, open popovers, focus) are
 // left untouched instead of doing a crude innerHTML replacement.
@@ -932,7 +990,14 @@ function _applyWidgetUpdate(widgetId, html) {
     htmlElem.style.overflowAnchor = "none";
 
     try {
-        Idiomorph.morph(target, html, { morphStyle: "outerHTML" });
+        Idiomorph.morph(target, html, {
+            morphStyle: "outerHTML",
+            ignoreActiveValue: true,
+            callbacks: {
+                // Returning false keeps the old node as it is.
+                beforeNodeMorphed: (oldNode) => !isUserEditedField(oldNode),
+            },
+        });
     } finally {
         htmlElem.style.overflowAnchor = prevAnchor;
     }
@@ -940,26 +1005,167 @@ function _applyWidgetUpdate(widgetId, html) {
     const liveTarget = document.querySelector(`.widget[data-widget-id="${widgetId}"]`);
     if (!liveTarget) return;
 
+    // setupGroups() reads dataset.currentTab once, at setup time, to decide
+    // which tab to display, so restore it first. Run it before anything
+    // that can read layout, so the morphed-in default tab never gets a style
+    // pass (and with it a slide-in animation) before the right tab is back.
+    restoreGroupTabStates(liveTarget, groupTabStates);
+    setupGroups();
+
+    // Toggle buttons that survived the morph belong to the old content.
+    // Remove them, so the setup below gives every list in this widget one
+    // fresh button. Lists in other widgets keep theirs and are skipped.
+    const staleButtons = liveTarget.querySelectorAll(".expand-toggle-button");
+    for (let i = 0; i < staleButtons.length; i++) {
+        staleButtons[i].remove();
+    }
+    const expandedContainers = liveTarget.querySelectorAll(".container-expanded");
+    for (let i = 0; i < expandedContainers.length; i++) {
+        expandedContainers[i].classList.remove("container-expanded");
+    }
+
     setupPopovers();
     setupCarousels();
     setupCollapsibleLists();
     setupCollapsibleGrids();
     restoreCollapsibleContainerStates(liveTarget, collapsibleContainerStates);
-    // setupGroups() reads dataset.currentTab once, at setup time, to decide
-    // which tab to display — it has to be restored before that call, not
-    // after, or it'll already have defaulted to the first tab by then.
-    restoreGroupTabStates(liveTarget, groupTabStates);
-    setupGroups();
-    // A background update shouldn't replay the tab slide-in animation as if
-    // the user had just clicked it.
-    const groupContents = liveTarget.querySelectorAll(".widget-group-content");
-    for (let i = 0; i < groupContents.length; i++) {
-        groupContents[i].style.animation = "none";
-    }
     setupMasonries();
     setupDynamicRelativeTime();
     setupLazyImages();
     setupTruncatedElementTitles();
+}
+
+// Weather widgets with `allow-location-change: true` render a location picker.
+// The listeners sit on the document, so they keep working for widget HTML
+// that live updates replace.
+let weatherLocationPickersInitialized = false;
+
+function setupWeatherLocationPickers() {
+    if (weatherLocationPickersInitialized) return;
+    weatherLocationPickersInitialized = true;
+
+    const pickerOf = (element) => element.closest(".weather-location-picker");
+
+    const setStatus = (picker, text) => {
+        const status = picker.querySelector(".weather-location-status");
+        if (status) status.textContent = text;
+    };
+
+    const setBusy = (picker, busy) => {
+        const buttons = picker.querySelectorAll(".weather-location-action");
+        for (let i = 0; i < buttons.length; i++) buttons[i].disabled = busy;
+    };
+
+    const send = async (picker, payload) => {
+        setBusy(picker, true);
+        setStatus(picker, "Updating…");
+
+        try {
+            const response = await fetch(`${pageData.baseURL}/api/weather/location`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ key: picker.dataset.weatherLocationKey, ...payload }),
+            });
+
+            let data = {};
+            try { data = await response.json(); } catch (e) { /* plain text error */ }
+
+            if (!response.ok) {
+                setStatus(picker, data.error || `Could not set location (${response.status})`);
+                setBusy(picker, false);
+                return;
+            }
+
+            setStatus(picker, data.reset ? "Reset, loading weather…" : `Set to ${data.name}, loading weather…`);
+
+            // With live updates the new widget HTML arrives over SSE within a
+            // second. Without them, reload to fetch the page again.
+            if (!pageData.dynamicUpdateEnabled) {
+                location.reload();
+            }
+        } catch (e) {
+            setStatus(picker, "Could not reach the server");
+            setBusy(picker, false);
+        }
+    };
+
+    document.addEventListener("click", (event) => {
+        const toggle = event.target.closest(".weather-location-toggle");
+        if (toggle) {
+            const picker = pickerOf(toggle);
+            const form = picker.querySelector(".weather-location-form");
+            form.hidden = !form.hidden;
+            toggle.setAttribute("aria-expanded", String(!form.hidden));
+
+            if (!form.hidden) {
+                const gps = form.querySelector('[data-weather-action="gps"]');
+                // Browsers only allow geolocation on HTTPS or localhost.
+                if (gps && !(window.isSecureContext && "geolocation" in navigator)) {
+                    gps.disabled = true;
+                    gps.title = "Needs HTTPS and a browser with location access";
+                }
+                form.querySelector(".weather-location-input").focus();
+            }
+            return;
+        }
+
+        const action = event.target.closest("[data-weather-action]");
+        if (!action) return;
+
+        const picker = pickerOf(action);
+        if (!picker) return;
+
+        if (action.dataset.weatherAction === "reset") {
+            send(picker, { reset: true });
+            return;
+        }
+
+        if (action.dataset.weatherAction === "gps") {
+            setBusy(picker, true);
+            setStatus(picker, "Getting your location…");
+
+            navigator.geolocation.getCurrentPosition(
+                (position) => send(picker, {
+                    latitude: position.coords.latitude,
+                    longitude: position.coords.longitude,
+                }),
+                (error) => {
+                    setBusy(picker, false);
+                    setStatus(picker, error.code === error.PERMISSION_DENIED
+                        ? "Location access was denied"
+                        : "Could not get your location");
+                },
+                { enableHighAccuracy: false, timeout: 15000, maximumAge: 10 * 60 * 1000 }
+            );
+        }
+    });
+
+    document.addEventListener("submit", (event) => {
+        const form = event.target.closest(".weather-location-form");
+        if (!form) return;
+
+        event.preventDefault();
+        const name = form.querySelector(".weather-location-input").value.trim();
+        if (name === "") return;
+
+        send(pickerOf(form), { name });
+    });
+}
+
+// A logout only deletes the session cookie of this browser. An open live
+// update stream checked the cookie when it connected, so other open tabs would
+// keep receiving fresh widget data. The login page announces the logout
+// (see login.js): close the stream and show the login page here as well.
+function setupLogoutListener() {
+    if (!("BroadcastChannel" in window)) return;
+
+    const authChannel = new BroadcastChannel("glance-auth");
+    authChannel.addEventListener("message", (event) => {
+        if (event.data !== "logged-out") return;
+
+        _closeSSE();
+        location.href = `${pageData.baseURL}/login`;
+    });
 }
 
 let _sseSource = null;
@@ -989,7 +1195,7 @@ function _initSSE() {
 }
 
 function _connectSSE() {
-    const url = `${pageData.baseURL}/api/sse/updates`;
+    const url = `${pageData.baseURL}/api/sse/updates?page=${encodeURIComponent(pageData.slug ?? "")}`;
     _sseSource = new EventSource(url, { withCredentials: true });
 
     _sseSource.addEventListener("widget-update", (event) => {
@@ -1036,6 +1242,18 @@ function _connectSSE() {
     };
 }
 
-window.addEventListener("beforeunload", _closeSSE);
+// Close the stream when the page is hidden for navigation, and open it again
+// when the browser restores the page from its back/forward cache. Closing on
+// beforeunload alone left a restored page without live updates.
+window.addEventListener("pagehide", _closeSSE);
+window.addEventListener("pageshow", (event) => {
+    if (!event.persisted || !pageData.dynamicUpdateEnabled || _sseSource !== null) {
+        return;
+    }
+
+    _sseIntentionallyClosed = false;
+    _sseRetryCount = 0;
+    _connectSSE();
+});
 
 setupPage();
