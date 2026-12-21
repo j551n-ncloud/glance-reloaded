@@ -877,6 +877,7 @@ async function setupPage() {
     }
 
     setupWeatherLocationPickers();
+    setupLogoutListener();
     _initSSE();
 }
 
@@ -1118,6 +1119,22 @@ function setupWeatherLocationPickers() {
         if (name === "") return;
 
         send(pickerOf(form), { name });
+    });
+}
+
+// A logout only deletes the session cookie of this browser. An open live
+// update stream checked the cookie when it connected, so other open tabs would
+// keep receiving fresh widget data. The login page announces the logout
+// (see login.js): close the stream and show the login page here as well.
+function setupLogoutListener() {
+    if (!("BroadcastChannel" in window)) return;
+
+    const authChannel = new BroadcastChannel("glance-auth");
+    authChannel.addEventListener("message", (event) => {
+        if (event.data !== "logged-out") return;
+
+        _closeSSE();
+        location.href = `${pageData.baseURL}/login`;
     });
 }
 
